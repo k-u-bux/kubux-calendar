@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QSplitter, QStatusBar, QMessageBox, QApplication,
     QCalendarWidget, QColorDialog, QDialog, QSizePolicy
 )
-from PySide6.QtCore import Qt, QTimer, Signal, QFileSystemWatcher
+from PySide6.QtCore import Qt, QTimer, Signal, QFileSystemWatcher, QPoint
 from PySide6.QtGui import QCloseEvent, QFont, QFontMetrics, QKeySequence, QShortcut
 
 from backend.config import Config
@@ -34,7 +34,7 @@ from .widgets.config_state import (
     set_labels_config,
 )
 from .sidebar import CalendarSidebar
-from .event_dialog import EventDialog
+from .event_dialog import EventDialog, EventPrefill
 from library.calendar_ref import resolve_calendar_id
 from library.log import debug_log, Level
 
@@ -1158,9 +1158,13 @@ class MainWindow(QMainWindow):
     def _open_event_dialog(
         self,
         event: Optional[EventData] = None,
-        initial_datetime: Optional[datetime] = None
-    ):
-        """Open an event dialog window."""
+        initial_datetime: Optional[datetime] = None,
+        prefill: Optional[EventPrefill] = None,
+    ) -> EventDialog:
+        """Open an event dialog window.
+
+        *prefill*: values a new event starts with (a clone).
+        """
         if event is None:
             # New event: make sure the configured default calendar has been
             # read (it may have been deferred — nothing cached at startup).
@@ -1170,17 +1174,30 @@ class MainWindow(QMainWindow):
             event_data=event,
             initial_datetime=initial_datetime,
             startup_default_calendar_id=self._startup_default_calendar_id,
+            prefill=prefill,
         )
-        
+
         dialog.event_saved.connect(self._on_event_saved)
         dialog.event_deleted.connect(self._on_event_deleted)
         dialog.closed.connect(lambda d=dialog: self._on_event_dialog_closed(d))
-        
+        dialog.clone_requested.connect(
+            lambda p, d=dialog: self._open_clone_dialog(d, p))
+
         self._event_dialogs.append(dialog)
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
-    
+        return dialog
+
+    def _open_clone_dialog(self, source: EventDialog, prefill: EventPrefill):
+        """Open a new-event window for a clone of *source*'s event.
+
+        Offset from the source window so the two do not sit exactly on
+        top of each other (both restore the same saved geometry).
+        """
+        clone = self._open_event_dialog(prefill=prefill)
+        clone.move(source.pos() + QPoint(30, 30))
+
     def _on_event_saved(self, event: EventData):
         """Handle event saved."""
         self._refresh_events()

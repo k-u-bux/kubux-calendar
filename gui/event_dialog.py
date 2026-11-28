@@ -4,6 +4,7 @@ Event Dialog for creating and editing calendar events.
 This is an independent window (not a modal dialog) for editing event details.
 """
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
 import pytz
@@ -66,27 +67,52 @@ COMMON_TZ = [
 FLOATING_LABEL = "Floating"
 
 
+@dataclass(frozen=True)
+class EventPrefill:
+    """Field values a new-event dialog starts with (a clone's source).
+
+    *start*/*end* are naive wall-clock times in *tzid* (None = floating),
+    exactly as the source dialog displayed them.  *calendar_id* None means
+    the calendar a new event would start on.
+    """
+    summary: str
+    calendar_id: Optional[str]
+    all_day: bool
+    tzid: Optional[str]
+    start: datetime
+    end: datetime
+    location: str
+    description: str
+    recurrence: Optional[RecurrenceRule]
+
+
 class EventDialog(QWidget):
     """Independent window for creating/editing calendar events."""
-    
+
     event_saved = Signal(EventData)
     event_deleted = Signal(EventData)
     closed = Signal()
-    
+    clone_requested = Signal(object)  # EventPrefill of the values shown
+
     def __init__(self, event_store: EventStore, event_data: Optional[EventData] = None,
                  initial_datetime: Optional[datetime] = None, parent=None,
-                 startup_default_calendar_id: Optional[str] = None):
+                 startup_default_calendar_id: Optional[str] = None,
+                 prefill: Optional[EventPrefill] = None):
         """*startup_default_calendar_id*: calendar a **new** event starts on.
 
         Supplied by MainWindow from ``[General] default_calendar`` (read at
         startup, in memory).  It takes precedence over the remembered
         last-used calendar until this run has used one itself; the dialog
         never persists it.
+
+        *prefill*: values a new event starts with (a clone); only used
+        when *event_data* is None.
         """
         super().__init__(parent)
         self.event_store = event_store
         self.event_data = event_data
         self.is_new = event_data is None
+        self.prefill = prefill if self.is_new else None
         self.initial_datetime = initial_datetime or datetime.now()
         self.startup_default_calendar_id = startup_default_calendar_id
         self.calendar_used_this_session = False
@@ -203,10 +229,12 @@ class EventDialog(QWidget):
             form.addRow(self.event_store.config.labels.field_calendar, self._calendar_combo)
             
             if self.is_new:
-                # New event: the config's [General] default_calendar decides
-                # at startup (passed in by MainWindow), otherwise the calendar
-                # used last — nothing is written here in either case.
-                last_calendar_id = (self.startup_default_calendar_id
+                # New event: a clone keeps its source's calendar; otherwise
+                # the config's [General] default_calendar decides at startup
+                # (passed in by MainWindow), otherwise the calendar used
+                # last — nothing is written here in any case.
+                last_calendar_id = ((self.prefill.calendar_id if self.prefill else None)
+                                    or self.startup_default_calendar_id
                                     or self._dialog_state.get("last_calendar_id"))
                 if last_calendar_id:
                     for i in range(self._calendar_combo.count()):
@@ -283,7 +311,13 @@ class EventDialog(QWidget):
             )
             self._delete_btn.clicked.connect(self._on_delete)
             button_layout.addWidget(self._delete_btn)
-        
+
+        self._clone_btn = None
+        if not self.is_new:
+            self._clone_btn = QPushButton(self.event_store.config.labels.button_clone)
+            self._clone_btn.clicked.connect(self._on_clone)
+            button_layout.addWidget(self._clone_btn)
+
         button_layout.addStretch()
         
         self._cancel_btn = QPushButton(self.event_store.config.labels.button_cancel)
@@ -365,6 +399,18 @@ class EventDialog(QWidget):
             self._start_edit.setDateTime(QDateTime(start_dt.replace(tzinfo=None)))
             self._end_edit.setDateTime(QDateTime(end_dt.replace(tzinfo=None)))
             self._recurrence_widget.set_recurrence(self.event_data.recurrence)
+        elif self.prefill:
+            # Clone — the source dialog's values, times as it displayed them
+            p = self.prefill
+            self._display_tzid = p.tzid  # init BEFORE setting combo, so _on_tz_changed has a valid old_tzid
+            self._set_tz_combo(p.tzid)
+            self._title_edit.setText(p.summary)
+            self._location_edit.setText(p.location)
+            self._description_edit.setText(p.description)
+            self._all_day_check.setChecked(p.all_day)
+            self._start_edit.setDateTime(QDateTime(p.start))
+            self._end_edit.setDateTime(QDateTime(p.end))
+            self._recurrence_widget.set_recurrence(p.recurrence)
         else:
             # New event — default to the configured local timezone
             try:
@@ -538,7 +584,28 @@ class EventDialog(QWidget):
                     self.close()
                 else:
                     QMessageBox.critical(self, "Error", "Failed to update event.")
-    
+
+    def _on_clone(self):
+        """Ask for a new-event window holding the values shown here.
+
+        This dialog stays open and unchanged, so it can be cloned again or
+        still be saved.  Edits typed into the fields but not saved are
+        carried into the clone.  A clone of a read-only event starts on the
+        calendar a new event would use.
+        """
+        calendar_id = None if self.event_data.read_only else self._calendar_combo.currentData()
+        self.clone_requested.emit(EventPrefill(
+            summary=self._title_edit.text(),
+            calendar_id=calendar_id,
+            all_day=self._all_day_check.isChecked(),
+            tzid=self._get_tzid_from_combo(),
+            start=self._start_edit.dateTime().toPython(),
+            end=self._end_edit.dateTime().toPython(),
+            location=self._location_edit.text(),
+            description=self._description_edit.toPlainText(),
+            recurrence=self._recurrence_widget.get_recurrence(),
+        ))
+
     def _on_delete(self):
         import sys
         if self.event_data is None:

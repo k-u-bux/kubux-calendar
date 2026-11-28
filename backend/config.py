@@ -162,6 +162,7 @@ class LabelsConfig:
     button_save: str = "Save"
     button_cancel: str = "Cancel"
     button_delete: str = "Delete"
+    button_clone: str = "Clone"
 
     # Recurrence Labels
     recurrence_title: str = "Recurrence"
@@ -465,6 +466,7 @@ class Config:
             button_save=labels_data.get('button_save', LabelsConfig.button_save),
             button_cancel=labels_data.get('button_cancel', LabelsConfig.button_cancel),
             button_delete=labels_data.get('button_delete', LabelsConfig.button_delete),
+            button_clone=labels_data.get('button_clone', LabelsConfig.button_clone),
             recurrence_title=labels_data.get('recurrence_title', LabelsConfig.recurrence_title),
             recurrence_repeat=labels_data.get('recurrence_repeat', LabelsConfig.recurrence_repeat),
             recurrence_every=labels_data.get('recurrence_every', LabelsConfig.recurrence_every),
