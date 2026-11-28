@@ -424,6 +424,34 @@ def test_delete_instance_not_confirmed_by_undefined_tzid(tmp_path):
     assert "uid-s" in sm._awaiting_confirmation["src1"]
 
 
+def test_delete_instance_confirmation_refresh_window(tmp_path):
+    """Regression: the confirmation window was read from ical_data only,
+    which a delete_instance op lacks — the refresh ran with None..None
+    and fetched nothing.  The window is anchored at instance_start and
+    has the width of a regular refresh, so other occurrences bring the
+    series back."""
+    from backend.event import SYNC_WINDOW_PAST_DAYS, SYNC_WINDOW_FUTURE_DAYS
+    fs = EventFS(base=tmp_path)
+    sources = {"src1": CalendarSource(id="src1", name="Cal1")}
+    fs.add_pending(PendingOp(
+        uid="uid-s", source_id="src1", operation="delete_instance",
+        instance_start=datetime.fromisoformat("2026-11-27T11:00:00+01:00"),
+    ))
+    sm = SyncManager(fs=fs, index=EventIndex(), sources=sources, config=_make_config())
+    op = fs.load_pending()[0]
+    result = {"success": 1, "failed": 0, "done_uids": ["uid-s"],
+              "sent": {"uid-s": SyncManager._op_signature(op)},
+              "last_sync_time": datetime.now()}
+    with patch.object(sm, "_enqueue_refresh") as enqueue:
+        sm._on_sync_pending_done(result)
+    inst = datetime(2026, 11, 27, 11, 0)
+    enqueue.assert_called_once_with(
+        "src1",
+        inst - timedelta(days=SYNC_WINDOW_PAST_DAYS + 1),
+        inst + timedelta(days=SYNC_WINDOW_FUTURE_DAYS + 1),
+    )
+
+
 # ----------------------------------------------------------------------
 # copy_state_from
 # ----------------------------------------------------------------------

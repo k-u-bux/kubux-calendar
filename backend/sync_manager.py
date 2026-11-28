@@ -1003,7 +1003,22 @@ class SyncManager:
                 w_end = None
                 for uid in self._awaiting_confirmation.get(sid, set()):
                     op = by_uid.get(uid)
-                    if op and op.ical_data:
+                    if op and op.operation == "delete_instance":
+                        # The affected time is the occurrence, not the
+                        # series.  The window must also hold other
+                        # occurrences: a server returns a series only
+                        # if a remaining occurrence lies in the window,
+                        # and only then does the refreshed master (with
+                        # its EXDATE) reach the cache.  Use the width of
+                        # a regular refresh.
+                        inst = op.instance_start.replace(tzinfo=None)
+                        lo = inst - timedelta(days=SYNC_WINDOW_PAST_DAYS)
+                        hi = inst + timedelta(days=SYNC_WINDOW_FUTURE_DAYS)
+                        if w_start is None or lo < w_start:
+                            w_start = lo
+                        if w_end is None or hi > w_end:
+                            w_end = hi
+                    elif op and op.ical_data:
                         try:
                             pev = ImmutableEvent.from_ical(
                                 op.ical_data, op.source_id, config_tz=self._config_tz,
