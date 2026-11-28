@@ -22,6 +22,7 @@ import uuid as _uuid
 
 from library.log import debug_log, Level
 from library.timezone_utils import to_utc
+from .event import find_master_vevent, exdate_for_instance, master_has_exdate
 
 
 # ==================== Data Types ====================
@@ -244,15 +245,16 @@ def caldav_add_exdate(calendar: CalendarInfo,
         if not ev:
             return False
         ical = ICalCalendar.from_ical(ev.data)
-        master = None
-        for comp in ical.walk():
-            if comp.name == "VEVENT" and "RECURRENCE-ID" not in comp:
-                master = comp
-                break
+        master = find_master_vevent(ical)
         if master is None:
             debug_log(Level.WARN, f"caldav: add_exdate - no master VEVENT for uid={uid}")
             return False
-        master.add("exdate", instance_start)
+        value, tzid = exdate_for_instance(master, instance_start)
+        if master_has_exdate(master, value, tzid):
+            debug_log(Level.DEBUG, f"caldav: add_exdate - EXDATE already on server for uid={uid}")
+            return True
+        master.add("exdate", value,
+                   parameters={"TZID": tzid} if tzid else None)
         ev.data = ical.to_ical().decode("utf-8")
         ev.save()
         return True

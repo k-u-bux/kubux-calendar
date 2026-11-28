@@ -371,6 +371,56 @@ def test_on_sync_pending_done_keeps_pending_for_confirmation(tmp_path):
     assert "uid-1" not in sm._awaiting_confirmation.get("src1", set())
 
 
+def _series_with_exdate(exdate_line):
+    return (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//\r\n"
+        "BEGIN:VEVENT\r\nUID:uid-s\r\n"
+        "DTSTART;TZID=Europe/Berlin:20261127T110000\r\n"
+        "DTEND;TZID=Europe/Berlin:20261127T120000\r\n"
+        "RRULE:FREQ=WEEKLY;BYDAY=FR\r\n" + exdate_line +
+        "SUMMARY:Series\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+
+def _awaiting_delete_instance(tmp_path, cached_ical):
+    """SyncManager with a delete_instance op awaiting confirmation and
+    *cached_ical* as the refreshed server copy of the series."""
+    fs = EventFS(base=tmp_path)
+    idx = EventIndex()
+    sources = {"src1": CalendarSource(id="src1", name="Cal1")}
+    fs.save_event(ImmutableEvent.from_ical(cached_ical, "src1", config_tz=UTC))
+    fs.add_pending(PendingOp(
+        uid="uid-s", source_id="src1", operation="delete_instance",
+        instance_start=datetime.fromisoformat("2026-11-27T11:00:00+01:00"),
+    ))
+    sm = SyncManager(fs=fs, index=idx, sources=sources, config=_make_config())
+    sm._awaiting_confirmation["src1"] = {"uid-s"}
+    return sm, fs
+
+
+def test_delete_instance_confirmed_by_exdate_in_cache(tmp_path):
+    """Regression: an instance delete leaves the series on the server, so
+    absence never came and the op stayed pending forever.  It is confirmed
+    when the refreshed master carries the EXDATE."""
+    sm, fs = _awaiting_delete_instance(
+        tmp_path,
+        _series_with_exdate("EXDATE;TZID=Europe/Berlin:20261127T110000\r\n"))
+    sm._confirm_pending_uids()
+    assert fs.load_pending() == []
+    assert "uid-s" not in sm._awaiting_confirmation.get("src1", set())
+
+
+def test_delete_instance_not_confirmed_by_undefined_tzid(tmp_path):
+    """An EXDATE under the undefined TZID "UTC+01:00" is not honoured by
+    the server and does not confirm the deletion."""
+    sm, fs = _awaiting_delete_instance(
+        tmp_path,
+        _series_with_exdate('EXDATE;TZID="UTC+01:00":20261127T110000\r\n'))
+    sm._confirm_pending_uids()
+    assert len(fs.load_pending()) == 1
+    assert "uid-s" in sm._awaiting_confirmation["src1"]
+
+
 # ----------------------------------------------------------------------
 # copy_state_from
 # ----------------------------------------------------------------------

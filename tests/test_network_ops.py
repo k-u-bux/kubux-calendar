@@ -462,6 +462,101 @@ def test_caldav_add_exdate_no_cal_returns_false():
     assert caldav_add_exdate(cal_info, "u1", datetime(2026, 1, 2, 10, 0, tzinfo=pytz.UTC)) is False
 
 
+from datetime import datetime
+import pytz
+
+
+def _series_ical(dtstart_line, extra=""):
+    return (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//\r\n"
+        "BEGIN:VEVENT\r\nUID:u1\r\n" + dtstart_line + "\r\n"
+        "RRULE:FREQ=WEEKLY;BYDAY=FR\r\n" + extra +
+        "SUMMARY:S\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+
+def _run_add_exdate(ical_text, instance_start):
+    """Run caldav_add_exdate against a mock server holding *ical_text*.
+
+    Returns (result, mock_event) — mock_event.data holds what was PUT.
+    """
+    from backend.network_ops import caldav_add_exdate, CalendarInfo
+    cal_info = CalendarInfo(id="cal1", name="Cal1", color="", url="",
+                            account_name="Personal", writable=True)
+    mock_cal = MagicMock()
+    mock_ev = MagicMock()
+    mock_ev.data = ical_text
+    mock_cal.event_by_uid.return_value = mock_ev
+    cal_info._caldav_cal = mock_cal
+    return caldav_add_exdate(cal_info, "u1", instance_start), mock_ev
+
+
+def _exdate_lines(ical_text):
+    return [l for l in ical_text.splitlines() if l.startswith("EXDATE")]
+
+
+# What pending.json yields after a round trip: a fixed-offset datetime.
+_FIXED_OFFSET_INSTANCE = datetime.fromisoformat("2026-11-27T11:00:00+01:00")
+
+
+def test_caldav_add_exdate_uses_dtstart_tzid():
+    """Regression: a fixed-offset instance_start was written with the
+    undefined TZID "UTC+01:00", which the server ignores.  The EXDATE
+    must carry the master DTSTART's own TZID and wall-clock time."""
+    ok, ev = _run_add_exdate(
+        _series_ical("DTSTART;TZID=Europe/Berlin:20261127T110000"),
+        _FIXED_OFFSET_INSTANCE)
+    assert ok is True
+    ev.save.assert_called_once()
+    assert _exdate_lines(ev.data) == ["EXDATE;TZID=Europe/Berlin:20261127T110000"]
+
+
+def test_caldav_add_exdate_utc_series():
+    ok, ev = _run_add_exdate(
+        _series_ical("DTSTART:20261127T100000Z"), _FIXED_OFFSET_INSTANCE)
+    assert ok is True
+    assert _exdate_lines(ev.data) == ["EXDATE:20261127T100000Z"]
+
+
+def test_caldav_add_exdate_all_day_series():
+    ok, ev = _run_add_exdate(
+        _series_ical("DTSTART;VALUE=DATE:20261127"),
+        datetime(2026, 11, 27, 0, 0, tzinfo=pytz.UTC))
+    assert ok is True
+    assert _exdate_lines(ev.data) == ["EXDATE;VALUE=DATE:20261127"]
+
+
+def test_caldav_add_exdate_floating_series():
+    # A floating instance is carried as its wall-clock time localized to UTC.
+    ok, ev = _run_add_exdate(
+        _series_ical("DTSTART:20261127T110000"),
+        datetime(2026, 11, 27, 11, 0, tzinfo=pytz.UTC))
+    assert ok is True
+    assert _exdate_lines(ev.data) == ["EXDATE:20261127T110000"]
+
+
+def test_caldav_add_exdate_skips_existing_exdate():
+    """An EXDATE already on the server is not added a second time."""
+    ok, ev = _run_add_exdate(
+        _series_ical("DTSTART;TZID=Europe/Berlin:20261127T110000",
+                     "EXDATE;TZID=Europe/Berlin:20261127T110000\r\n"),
+        _FIXED_OFFSET_INSTANCE)
+    assert ok is True
+    ev.save.assert_not_called()
+
+
+def test_caldav_add_exdate_undefined_tzid_does_not_count():
+    """An EXDATE at the same wall-clock time under the undefined TZID
+    "UTC+01:00" is not the exclusion — the correct one is still added."""
+    junk = 'EXDATE;TZID="UTC+01:00":20261127T110000\r\n'
+    ok, ev = _run_add_exdate(
+        _series_ical("DTSTART;TZID=Europe/Berlin:20261127T110000", junk),
+        _FIXED_OFFSET_INSTANCE)
+    assert ok is True
+    ev.save.assert_called_once()
+    assert "EXDATE;TZID=Europe/Berlin:20261127T110000" in _exdate_lines(ev.data)
+
+
 # ----------------------------------------------------------------------
 # Regression: ics_fetch must respect the declared charset and only
 # default to UTF-8 (RFC 5545) when none is declared

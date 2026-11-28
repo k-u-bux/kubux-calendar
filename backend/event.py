@@ -16,7 +16,7 @@ from icalendar import Calendar as ICalCalendar, Event as ICalEvent
 import uuid as _uuid
 from library.log import debug_log, Level
 from library.timezone_utils import ensure_tz, get_local_timezone
-from library.windows_tz import standard_timezone_name
+from library.windows_tz import standard_timezone_name, timezone_for
 
 
 # Shared sync window constants (used by EventStore and SyncManager).
@@ -67,6 +67,83 @@ def ical_events_match(a: str, b: str) -> bool:
         return True
     except Exception:
         return a == b  # fallback
+
+
+# ==================== EXDATE helpers ====================
+
+def find_master_vevent(cal: ICalCalendar):
+    """Return the master VEVENT (the one without RECURRENCE-ID), or None."""
+    for comp in cal.walk():
+        if comp.name == "VEVENT" and "RECURRENCE-ID" not in comp:
+            return comp
+    return None
+
+
+def exdate_for_instance(master, instance_start: datetime) -> tuple:
+    """Return ``(value, tzid)`` of the EXDATE excluding *instance_start*.
+
+    The EXDATE is written in the same form as the master's DTSTART — a
+    date for an all-day series, UTC for a UTC series, wall-clock time
+    with DTSTART's own TZID for a zoned series, floating for a floating
+    one.  A TZID nothing defines (e.g. the ``UTC+01:00`` a fixed-offset
+    datetime would get) is not understood by servers, so the instance
+    is never written with its own tzinfo.
+
+    *tzid* is None when the EXDATE carries no TZID parameter.
+    """
+    dtstart = master["DTSTART"]
+    dt = dtstart.dt
+    if not isinstance(dt, datetime):
+        return instance_start.date(), None
+    tzid = dtstart.params.get("TZID")
+    if tzid:
+        tz = dt.tzinfo or timezone_for(tzid)
+        if tz is None:
+            raise ValueError(f"DTSTART has unknown TZID {tzid!r}")
+        return instance_start.astimezone(tz).replace(tzinfo=None), tzid
+    if dt.tzinfo is not None:
+        return instance_start.astimezone(pytz.UTC), None
+    # Floating: the instance carries the floating wall-clock time.
+    return instance_start.replace(tzinfo=None), None
+
+
+def _exdate_key(value, tzid: Optional[str]) -> tuple:
+    """Comparison key for one EXDATE value as written (value + TZID)."""
+    if not isinstance(value, datetime):
+        return ("DATE", value)
+    if tzid:
+        return (tzid, value.replace(tzinfo=None))
+    if value.tzinfo is not None:
+        return ("UTC", value.astimezone(pytz.UTC).replace(tzinfo=None))
+    return (None, value)
+
+
+def master_has_exdate(master, value, tzid: Optional[str]) -> bool:
+    """True if *master* already carries the EXDATE ``(value, tzid)``.
+
+    Compares the written form, TZID included: an EXDATE at the same
+    wall-clock time under a different (or undefined) TZID does not count.
+    """
+    prop = master.get("EXDATE")
+    if prop is None:
+        return False
+    props = prop if isinstance(prop, list) else [prop]
+    wanted = _exdate_key(value, tzid)
+    for p in props:
+        p_tzid = p.params.get("TZID")
+        for d in p.dts:
+            if _exdate_key(d.dt, p_tzid) == wanted:
+                return True
+    return False
+
+
+def instance_excluded(ical_text: str, instance_start: datetime) -> bool:
+    """True if the master VEVENT in *ical_text* excludes *instance_start*."""
+    master = find_master_vevent(ICalCalendar.from_ical(ical_text))
+    if master is None:
+        return False
+    value, tzid = exdate_for_instance(master, instance_start)
+    return master_has_exdate(master, value, tzid)
 
 
 # ==================== Recurrence Rule ====================

@@ -23,7 +23,7 @@ from library.color_utils import get_unused_color
 from .event import (
     ImmutableEvent, CalendarSource,
     SYNC_WINDOW_PAST_DAYS, SYNC_WINDOW_FUTURE_DAYS,
-    ical_events_match, PENDING_OP_TO_STATE,
+    ical_events_match, instance_excluded, PENDING_OP_TO_STATE,
 )
 from .event_fs import EventFS, SourceMeta, PendingOp
 from .event_index import EventIndex
@@ -1017,6 +1017,7 @@ class SyncManager:
         the same iCal text, the server has the new data — remove the op and
         the pending file.  For deletes, confirmation is the *absence* of
         the event in the window (the refresh already removed it from cache).
+        For instance deletes, it is the EXDATE in the cached master.
         """
         if not self._awaiting_confirmation:
             return
@@ -1037,9 +1038,18 @@ class SyncManager:
                 # Deletion is confirmed when the event no longer appears in
                 # cache.  replace_source() already removed it from cache if
                 # the server no longer returns it (inside the sync window).
+                # An instance deletion leaves the series in place; it is
+                # confirmed when the cached master carries the EXDATE.
                 cached = self._fs.load_event(op.source_id, op.uid)
                 if cached is None:
                     debug_log(Level.DEBUG, f"sync: deletion confirmed for uid={op.uid} — absent from server")
+                    self._awaiting_confirmation[op.source_id].discard(op.uid)
+                    self._confirmation_attempt_time.pop(op.uid, None)
+                    confirmed_any = True
+                    continue  # drop op
+                elif (op.operation == "delete_instance"
+                      and instance_excluded(cached.ical_data, op.instance_start)):
+                    debug_log(Level.DEBUG, f"sync: instance deletion confirmed for uid={op.uid} — EXDATE present on server")
                     self._awaiting_confirmation[op.source_id].discard(op.uid)
                     self._confirmation_attempt_time.pop(op.uid, None)
                     confirmed_any = True
