@@ -249,12 +249,9 @@ def test_recurrence_until_format_matches_start_end(qapp, tmp_path):
 
 
 # ----------------------------------------------------------------------
-# Clone: the edit dialog asks for a new-event window prefilled with the
-# values it shows; it stays open and unchanged itself
+# Clone: an event dialog asks for a new-event window holding the values
+# it shows; it stays open and unchanged itself
 # ----------------------------------------------------------------------
-
-from gui.event_dialog import EventPrefill
-
 
 def _capture_create(store):
     created = []
@@ -267,98 +264,99 @@ def _capture_create(store):
     return created
 
 
-def _clone_prefill(dlg):
+def _clone_request(dlg):
     got = []
     dlg.clone_requested.connect(got.append)
     dlg._on_clone()
-    assert len(got) == 1
+    assert got == [dlg]
     return got[0]
 
 
-def test_new_dialog_has_no_clone_button(qapp, tmp_path):
+def _clone_dialog(store, source, startup_default=None):
+    with patch("gui.event_dialog.QMessageBox"):
+        return EventDialog(store, event_data=None, clone_of=source,
+                           startup_default_calendar_id=startup_default)
+
+
+def _save(dlg):
+    with patch("gui.event_dialog.QMessageBox"):
+        dlg._on_save()
+
+
+def test_new_dialog_has_clone_button(qapp, tmp_path):
     dlg = _new_dialog(_make_store(tmp_path))
-    assert dlg._clone_btn is None
+    assert dlg._clone_btn is not None
 
 
 def test_clone_leaves_edit_dialog_unchanged(qapp, tmp_path):
     store = _two_calendar_store(tmp_path)
     dlg = _new_dialog(store, event_data=_make_event_view("Dentist"))
-    _clone_prefill(dlg)
-    _clone_prefill(dlg)  # can be cloned again
+    _clone_request(dlg)
+    _clone_request(dlg)  # can be cloned again
     assert not dlg.is_new and dlg.event_data is not None
     assert dlg.windowTitle() == "Edit: Dentist"
 
 
-def test_clone_prefill_carries_shown_values(qapp, tmp_path):
+def test_clone_saves_copy_of_shown_values(qapp, tmp_path):
     store = _two_calendar_store(tmp_path)
     ev = _make_event_view("Dentist")
     ev.source = CalendarSource(id=BERUFLICH, name="beruflich", source_type="caldav")
-    dlg = _new_dialog(store, event_data=ev)
-    dlg._title_edit.setText("Dentist (follow-up)")  # unsaved edit
-    dlg._start_edit.setDateTime(QDateTime(datetime(2026, 2, 3, 9, 0)))
-    dlg._end_edit.setDateTime(QDateTime(datetime(2026, 2, 3, 10, 0)))
+    source = _new_dialog(store, event_data=ev)
+    # unsaved edits in the source window
+    source._title_edit.setText("Dentist (follow-up)")
+    source._location_edit.setText("Practice")
+    source._description_edit.setText("Bring card")
+    source._set_tz_combo("Europe/Berlin")
+    source._start_edit.setDateTime(QDateTime(datetime(2026, 2, 3, 9, 0)))
+    source._end_edit.setDateTime(QDateTime(datetime(2026, 2, 3, 10, 0)))
 
-    p = _clone_prefill(dlg)
-
-    assert p.summary == "Dentist (follow-up)"
-    assert p.calendar_id == BERUFLICH
-    assert (p.start, p.end) == (datetime(2026, 2, 3, 9, 0), datetime(2026, 2, 3, 10, 0))
-    assert p.tzid is None  # floating, as shown
-
-
-def test_clone_of_read_only_event_has_no_calendar(qapp, tmp_path):
-    ev = _make_event_view("Holiday")
-    ev.read_only = True
-    ev.calendar_name = "Feiertage"
-    dlg = _new_dialog(_two_calendar_store(tmp_path), event_data=ev)
-    assert _clone_prefill(dlg).calendar_id is None
-
-
-def _prefill(**kw):
-    base = dict(summary="Dentist", calendar_id=None, all_day=False,
-                tzid="Europe/Berlin", start=datetime(2026, 2, 3, 9, 0),
-                end=datetime(2026, 2, 3, 10, 0), location="Practice",
-                description="Bring card", recurrence=None)
-    base.update(kw)
-    return EventPrefill(**base)
-
-
-def _prefilled_dialog(store, prefill, startup_default=None):
-    with patch("gui.event_dialog.QMessageBox"):
-        return EventDialog(store, event_data=None, prefill=prefill,
-                           startup_default_calendar_id=startup_default)
-
-
-def test_prefilled_dialog_saves_copy(qapp, tmp_path):
-    store = _two_calendar_store(tmp_path)
     created = _capture_create(store)
-    dlg = _prefilled_dialog(store, _prefill(calendar_id=BERUFLICH),
-                            startup_default=URLAUB)
-    assert dlg.is_new
-    assert dlg.windowTitle() == store.config.labels.dialog_new_event
-    assert dlg._tz_combo.currentText() == "Europe/Berlin"
-    assert dlg._start_edit.dateTime().toPython() == datetime(2026, 2, 3, 9, 0)
-
-    with patch("gui.event_dialog.QMessageBox"):
-        dlg._on_save()
+    clone = _clone_dialog(store, source, startup_default=URLAUB)
+    assert clone.is_new
+    assert clone.windowTitle() == store.config.labels.dialog_new_event
+    _save(clone)
 
     assert len(created) == 1
     kw = created[0]
     assert kw["calendar_id"] == BERUFLICH  # source calendar beats the default
-    assert (kw["summary"], kw["location"], kw["description"]) == ("Dentist", "Practice", "Bring card")
+    assert (kw["summary"], kw["location"], kw["description"]) == (
+        "Dentist (follow-up)", "Practice", "Bring card")
     assert kw["start"].replace(tzinfo=None) == datetime(2026, 2, 3, 9, 0)
+    assert kw["end"].replace(tzinfo=None) == datetime(2026, 2, 3, 10, 0)
     assert str(kw["start"].tzinfo) == "Europe/Berlin"
 
 
-def test_prefilled_dialog_without_calendar_uses_new_event_default(qapp, tmp_path):
+def test_clone_of_read_only_event_uses_new_event_default(qapp, tmp_path):
     store = _two_calendar_store(tmp_path)
-    dlg = _prefilled_dialog(store, _prefill(calendar_id=None), startup_default=BERUFLICH)
-    assert dlg._calendar_combo.currentData() == BERUFLICH
+    ev = _make_event_view("Holiday")
+    ev.read_only = True
+    ev.calendar_name = "Feiertage"
+    source = _new_dialog(store, event_data=ev)
+    clone = _clone_dialog(store, source, startup_default=BERUFLICH)
+    assert clone._calendar_combo.currentData() == BERUFLICH
+
+
+def test_clone_of_new_event_dialog(qapp, tmp_path):
+    store = _two_calendar_store(tmp_path)
+    source = _new_dialog(store, startup_default=URLAUB)
+    source._title_edit.setText("Standup")
+    source._calendar_combo.setCurrentIndex(source._calendar_combo.findData(BERUFLICH))
+    _clone_request(source)
+
+    created = _capture_create(store)
+    clone = _clone_dialog(store, source, startup_default=URLAUB)
+    _save(clone)
+
+    assert len(created) == 1
+    assert created[0]["summary"] == "Standup"
+    assert created[0]["calendar_id"] == BERUFLICH
+    assert created[0]["start"].replace(tzinfo=None) == datetime(2026, 1, 1, 10, 0)
+    assert source.is_new and source._title_edit.text() == "Standup"
 
 
 def test_main_window_opens_offset_clone_window(qapp, tmp_path):
-    """Clone in an edit window opens a separate, prefilled new-event
-    window (wired like any other), offset from the source window."""
+    """Clone opens a separate new-event window (wired like any other),
+    offset from its source window; that window can be cloned in turn."""
     from types import SimpleNamespace
     from PySide6.QtCore import QPoint
     from gui.main_window import MainWindow
@@ -373,7 +371,7 @@ def test_main_window_opens_offset_clone_window(qapp, tmp_path):
         _event_dialogs=[],
     )
     mw._open_event_dialog = lambda **kw: MainWindow._open_event_dialog(mw, **kw)
-    mw._open_clone_dialog = lambda s, p: MainWindow._open_clone_dialog(mw, s, p)
+    mw._open_clone_dialog = lambda s: MainWindow._open_clone_dialog(mw, s)
 
     source = mw._open_event_dialog(event=_make_event_view("Dentist"))
     source.move(100, 100)
@@ -385,5 +383,12 @@ def test_main_window_opens_offset_clone_window(qapp, tmp_path):
     assert clone._title_edit.text() == "Dentist"
     assert clone.pos() == source.pos() + QPoint(30, 30)
     assert not source.is_new  # source window untouched
-    for d in (source, clone):
+
+    clone._title_edit.setText("Dentist 2")
+    clone._on_clone()  # clone of an unsaved clone
+    assert len(mw._event_dialogs) == 3
+    second = mw._event_dialogs[2]
+    assert second._title_edit.text() == "Dentist 2"
+    assert second.pos() == clone.pos() + QPoint(30, 30)
+    for d in (source, clone, second):
         d.close()

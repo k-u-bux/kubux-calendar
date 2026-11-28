@@ -34,7 +34,7 @@ from .widgets.config_state import (
     set_labels_config,
 )
 from .sidebar import CalendarSidebar
-from .event_dialog import EventDialog, EventPrefill
+from .event_dialog import EventDialog
 from library.calendar_ref import resolve_calendar_id
 from library.log import debug_log, Level
 
@@ -1159,11 +1159,12 @@ class MainWindow(QMainWindow):
         self,
         event: Optional[EventData] = None,
         initial_datetime: Optional[datetime] = None,
-        prefill: Optional[EventPrefill] = None,
+        clone_of: Optional[EventDialog] = None,
     ) -> EventDialog:
         """Open an event dialog window.
 
-        *prefill*: values a new event starts with (a clone).
+        *clone_of*: dialog whose shown values a new event starts with (a
+        clone).
         """
         if event is None:
             # New event: make sure the configured default calendar has been
@@ -1174,14 +1175,13 @@ class MainWindow(QMainWindow):
             event_data=event,
             initial_datetime=initial_datetime,
             startup_default_calendar_id=self._startup_default_calendar_id,
-            prefill=prefill,
+            clone_of=clone_of,
         )
 
         dialog.event_saved.connect(self._on_event_saved)
         dialog.event_deleted.connect(self._on_event_deleted)
         dialog.closed.connect(lambda d=dialog: self._on_event_dialog_closed(d))
-        dialog.clone_requested.connect(
-            lambda p, d=dialog: self._open_clone_dialog(d, p))
+        dialog.clone_requested.connect(self._open_clone_dialog)
 
         self._event_dialogs.append(dialog)
         dialog.show()
@@ -1189,13 +1189,13 @@ class MainWindow(QMainWindow):
         dialog.activateWindow()
         return dialog
 
-    def _open_clone_dialog(self, source: EventDialog, prefill: EventPrefill):
-        """Open a new-event window for a clone of *source*'s event.
+    def _open_clone_dialog(self, source: EventDialog):
+        """Open a new-event window holding the values *source* shows.
 
         Offset from the source window so the two do not sit exactly on
         top of each other (both restore the same saved geometry).
         """
-        clone = self._open_event_dialog(prefill=prefill)
+        clone = self._open_event_dialog(clone_of=source)
         clone.move(source.pos() + QPoint(30, 30))
 
     def _on_event_saved(self, event: EventData):
