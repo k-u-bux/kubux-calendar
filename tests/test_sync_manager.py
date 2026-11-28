@@ -354,7 +354,10 @@ def test_on_sync_pending_done_keeps_pending_for_confirmation(tmp_path):
 
     sm = SyncManager(fs=fs, index=idx, sources=sources, config=cfg)
 
-    result = {"success": 1, "failed": 0, "done_uids": ["uid-1"], "last_sync_time": datetime.now()}
+    sent_op = fs.load_pending()[0]
+    result = {"success": 1, "failed": 0, "done_uids": ["uid-1"],
+              "sent": {"uid-1": SyncManager._op_signature(sent_op)},
+              "last_sync_time": datetime.now()}
     sm._on_sync_pending_done(result)
 
     # Op is still pending (awaiting read-back confirmation)
@@ -744,7 +747,7 @@ def test_do_sync_pending_success(tmp_path):
     sm = SyncManager(fs=fs, index=idx, sources=sources, config=cfg)
     fs.add_pending(PendingOp(uid="u1", source_id="src1", operation="create"))
     with patch.object(sm, "_sync_one", return_value=True):
-        result = sm._do_sync_pending({}, {}, sources, {}, {})
+        result = sm._do_sync_pending({}, {}, sources, {}, {}, {})
     assert result["success"] == 1
     assert result["done_uids"] == ["u1"]
 
@@ -757,10 +760,57 @@ def test_do_sync_pending_failure_counts(tmp_path):
     sm = SyncManager(fs=fs, index=idx, sources=sources, config=cfg)
     fs.add_pending(PendingOp(uid="u1", source_id="src1", operation="delete"))
     with patch.object(sm, "_sync_one", return_value=False):
-        result = sm._do_sync_pending({}, {}, sources, {}, {})
+        result = sm._do_sync_pending({}, {}, sources, {}, {}, {})
     assert result["success"] == 0
     assert result["failed"] == 1
     assert result["done_uids"] == []
+
+
+def _awaiting_create(tmp_path, sent_ical, current_ical, sent_ago_s):
+    """SyncManager whose create op for u1 was sent *sent_ago_s* seconds
+    ago with *sent_ical*; pending.json now holds *current_ical*."""
+    fs = EventFS(base=tmp_path)
+    sources = {"src1": CalendarSource(id="src1", name="Cal1", account_name="acc1")}
+    sm = SyncManager(fs=fs, index=EventIndex(), sources=sources, config=_make_config())
+    sent = PendingOp(uid="u1", source_id="src1", operation="create", ical_data=sent_ical)
+    fs.add_pending(PendingOp(uid="u1", source_id="src1", operation="create", ical_data=current_ical))
+    awaiting = {"src1": {"u1"}}
+    attempt = {"u1": datetime.now() - timedelta(seconds=sent_ago_s)}
+    sent_ops = {"u1": SyncManager._op_signature(sent)}
+    return sm, sources, awaiting, attempt, sent_ops
+
+
+def test_do_sync_pending_skips_op_awaiting_confirmation(tmp_path):
+    """Regression: the loop ran over all ops instead of the filtered ones,
+    so an op awaiting confirmation was re-sent on every pass."""
+    sm, sources, awaiting, attempt, sent_ops = _awaiting_create(
+        tmp_path, BASIC_ICAL, BASIC_ICAL, sent_ago_s=10)
+    with patch.object(sm, "_sync_one", return_value=True) as sync_one:
+        result = sm._do_sync_pending({}, {}, sources, awaiting, attempt, sent_ops)
+    sync_one.assert_not_called()
+    assert result["skipped_uids"] == ["u1"]
+
+
+def test_do_sync_pending_resends_after_ttl(tmp_path):
+    sm, sources, awaiting, attempt, sent_ops = _awaiting_create(
+        tmp_path, BASIC_ICAL, BASIC_ICAL, sent_ago_s=10_000)  # far past the TTL
+    with patch.object(sm, "_sync_one", return_value=True) as sync_one:
+        result = sm._do_sync_pending({}, {}, sources, awaiting, attempt, sent_ops)
+    sync_one.assert_called_once()
+    assert result["done_uids"] == ["u1"]
+
+
+def test_do_sync_pending_sends_newer_edit_while_awaiting(tmp_path):
+    """A newer edit of a uid whose earlier PUT awaits confirmation is
+    sent right away, not held back until the TTL expires."""
+    newer = BASIC_ICAL.replace("SUMMARY:Test", "SUMMARY:Edited")
+    sm, sources, awaiting, attempt, sent_ops = _awaiting_create(
+        tmp_path, BASIC_ICAL, newer, sent_ago_s=10)
+    with patch.object(sm, "_sync_one", return_value=True) as sync_one:
+        result = sm._do_sync_pending({}, {}, sources, awaiting, attempt, sent_ops)
+    sync_one.assert_called_once()
+    assert result["sent"]["u1"][2] == newer
+
 
 
 # ----------------------------------------------------------------------

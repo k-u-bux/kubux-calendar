@@ -98,6 +98,10 @@ class SyncManager:
         # will be re-PUT (see _do_sync_pending).
         self._awaiting_confirmation: dict[str, set[str]] = {}
         self._confirmation_attempt_time: dict[str, datetime] = {}
+        # uid → signature of the op that was sent (see _op_signature).
+        # Only that exact op is skipped while awaiting confirmation; a
+        # newer edit of the same uid is sent right away.
+        self._sent_ops: dict[str, tuple] = {}
         self._CONFIRMATION_TTL = 300  # 5 minutes before re-PUT
 
     # ------------------------------------------------------------------
@@ -822,9 +826,16 @@ class SyncManager:
             sid: set(uids) for sid, uids in self._awaiting_confirmation.items()
         }
         attempt_time_snapshot = dict(self._confirmation_attempt_time)
+        sent_snapshot = dict(self._sent_ops)
         dispatch_task(self._on_sync_pending_done, self._do_sync_pending,
                       calendars_snapshot, sessions_snapshot, sources_snapshot,
-                      awaiting_snapshot, attempt_time_snapshot)
+                      awaiting_snapshot, attempt_time_snapshot, sent_snapshot)
+
+    @staticmethod
+    def _op_signature(op: PendingOp) -> tuple:
+        """What a pending op sends to the server — equal signatures mean
+        the same change."""
+        return (op.operation, op.source_id, op.ical_data, op.instance_start)
 
     def _do_sync_pending(
         self,
@@ -833,6 +844,7 @@ class SyncManager:
         sources: dict[str, CalendarSource],
         awaiting_uids_snapshot: dict[str, set[str]],
         attempt_time_snapshot: dict[str, datetime],
+        sent_snapshot: dict[str, tuple],
     ) -> dict:
         """Runs in worker thread. Returns result dict — no shared state mutation.
 
@@ -840,6 +852,8 @@ class SyncManager:
         still in pending.json, but sync has already PUT them; a refresh is
         in flight to confirm).  If a uid has been awaiting > CONFIRMATION_TTL
         it is re-PUT anyway (the confirmation refresh may never have come).
+        An op that differs from the one sent for its uid (a newer edit) is
+        not skipped.
         """
         now = datetime.now()
         ops = self._fs.load_pending()
@@ -849,6 +863,10 @@ class SyncManager:
         for op in ops:
             awaiting = awaiting_uids_snapshot.get(op.source_id, set())
             if op.uid not in awaiting:
+                filtered.append(op)
+                continue
+            if sent_snapshot.get(op.uid) != self._op_signature(op):
+                debug_log(Level.DEBUG, f"sync: uid={op.uid} changed since it was sent — PUT the newer edit")
                 filtered.append(op)
                 continue
             # Check if this uid has been waiting too long — re-PUT it
@@ -861,18 +879,19 @@ class SyncManager:
                 result["skipped_uids"].append(op.uid)
                 debug_log(Level.DEBUG, f"sync: skipping uid={op.uid} — awaiting confirmation")
 
-        result = {"success": 0, "failed": 0, "done_uids": [], "skipped_uids": result.get("skipped_uids", []), "last_sync_time": None}
+        result = {"success": 0, "failed": 0, "done_uids": [], "sent": {}, "skipped_uids": result.get("skipped_uids", []), "last_sync_time": None}
 
-        debug_log(Level.DEBUG, f"sync: {len(ops)} pending ops to process")
+        debug_log(Level.DEBUG, f"sync: {len(filtered)} of {len(ops)} pending ops to process")
         debug_log(Level.DEBUG, f"sync: calendars keys: {list(calendars.keys())}")
         debug_log(Level.DEBUG, f"sync: sessions keys: {list(sessions.keys())}")
 
-        for op in ops:
+        for op in filtered:
             debug_log(Level.DEBUG, f"sync: processing op={op.operation} uid={op.uid} source_id={op.source_id}")
             ok = self._sync_one(op, calendars, sessions, sources)
             if ok:
                 result["success"] += 1
                 result["done_uids"].append(op.uid)
+                result["sent"][op.uid] = self._op_signature(op)
             else:
                 result["failed"] += 1
 
@@ -948,6 +967,7 @@ class SyncManager:
             if op is None:
                 continue
             self._confirmation_attempt_time[uid] = datetime.now()
+            self._sent_ops[uid] = result["sent"][uid]
             debug_log(Level.DEBUG, f"sync: PUT succeeded for uid={uid} op={op.operation} source_id={op.source_id} — awaiting read-back confirmation")
             if op.operation == "delete":
                 # Delete is confirmed by absence: after the refresh removes
@@ -1045,6 +1065,7 @@ class SyncManager:
                     debug_log(Level.DEBUG, f"sync: deletion confirmed for uid={op.uid} — absent from server")
                     self._awaiting_confirmation[op.source_id].discard(op.uid)
                     self._confirmation_attempt_time.pop(op.uid, None)
+                    self._sent_ops.pop(op.uid, None)
                     confirmed_any = True
                     continue  # drop op
                 elif (op.operation == "delete_instance"
@@ -1052,6 +1073,7 @@ class SyncManager:
                     debug_log(Level.DEBUG, f"sync: instance deletion confirmed for uid={op.uid} — EXDATE present on server")
                     self._awaiting_confirmation[op.source_id].discard(op.uid)
                     self._confirmation_attempt_time.pop(op.uid, None)
+                    self._sent_ops.pop(op.uid, None)
                     confirmed_any = True
                     continue  # drop op
                 else:
@@ -1073,6 +1095,7 @@ class SyncManager:
                     debug_log(Level.DEBUG, f"sync: PUT confirmed for uid={op.uid} — server data matches pending edit")
                     self._awaiting_confirmation[op.source_id].discard(op.uid)
                     self._confirmation_attempt_time.pop(op.uid, None)
+                    self._sent_ops.pop(op.uid, None)
                     confirmed_any = True
                     continue  # drop op (confirmed)
                 else:
