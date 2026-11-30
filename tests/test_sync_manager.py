@@ -936,6 +936,40 @@ def test_refresh_ics_not_icalendar_keeps_cached_events(tmp_path):
     assert len(fs.list_events("ics:Holidays")) == 1     # cache survives
 
 
+def test_refresh_ics_long_uid(tmp_path):
+    """Regression: NAME_MAX-busting UIDs must not abort the whole feed.
+
+    Exchange "availability" subscriptions carry UIDs holding a busy-time
+    blob; hex-encoding one overruns the 255-byte file-name limit, the
+    write raised OSError, and the source synced nothing at all — the
+    download looked flaky because it depended on which events the feed
+    happened to contain.
+    """
+    long_uid = ("busy-040000008200E00074C5B7101A82E00800000000F834F45EF356DD01"
+                "0000000000000000100000003046CD5A69826F41B9A2E6BEF1134317"
+                "-mod@kubux.net")
+    feed = (
+        "BEGIN:VCALENDAR\r\n"
+        "VERSION:2.0\r\n"
+        "PRODID:-//Test//\r\n"
+        "BEGIN:VEVENT\r\n"
+        "DTSTART:20260101T100000Z\r\n"
+        "DTEND:20260101T110000Z\r\n"
+        "SUMMARY:Busy\r\n"
+        f"UID:{long_uid}\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    sm, fs = _ics_fixture(tmp_path)
+    with patch("backend.sync_manager.ics_fetch", return_value=feed):
+        result = sm._refresh_ics(          # parses for real, no mock
+            "ics:Holidays", datetime.now(UTC),
+            datetime(2025, 1, 1, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC),
+        )
+    assert result["ok"] is True
+    assert [e.uid for e in fs.list_events("ics:Holidays")] == [long_uid]
+
+
 # ----------------------------------------------------------------------
 # Regression: failed refresh must not record a sync window (would make
 # is_range_covered claim the stale cache is fresh and suppress refetch)

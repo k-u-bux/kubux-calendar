@@ -17,6 +17,7 @@ pending entry is removed (confirmed).
 
 import json
 import os
+import hashlib
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime
@@ -35,9 +36,36 @@ import pytz
 
 # ==================== Helpers ====================
 
+# A filesystem name may be at most NAME_MAX (255) bytes on Linux, and a
+# UID is server-controlled — Exchange "availability" feeds pack a whole
+# busy-time blob into it (131 characters seen in the wild), which hex
+# encoding doubles.
+#
+# The budget is 255 minus the longest suffix the helper is used with
+# (".json"), rounded down to an even number because hex encoding always
+# produces an even-length string.  250 keeps the hex form for every name
+# that ever fitted within NAME_MAX before, so no file that already exists
+# in a cache is renamed by the digest fallback — it only takes over names
+# that could not be written at all.
+_MAX_STEM = 250
+
+
 def _safe_filename(name: str) -> str:
-    """Encode *name* as a hex string safe for filesystem use."""
-    return name.encode("utf-8").hex()
+    """Encode *name* deterministically as a filesystem-safe file name.
+
+    Names that fit keep their hex form, which stays readable when you
+    list a cache directory.  Names too long for NAME_MAX are replaced by
+    a digest, which is still deterministic — loading or deleting the
+    same UID later computes the same file name — and collision-free for
+    any realistic input.  The digest form starts with ``z``, a character
+    hex encoding never produces, so the two families cannot collide with
+    each other either.
+    """
+    raw = name.encode("utf-8")
+    encoded = raw.hex()
+    if len(encoded) <= _MAX_STEM:
+        return encoded
+    return "z" + hashlib.blake2b(raw, digest_size=32).hexdigest()
 
 
 def _atomic_write(path: Path, data: str | bytes, *, binary: bool = False) -> None:

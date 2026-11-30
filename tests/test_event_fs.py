@@ -30,6 +30,73 @@ def test_safe_filename():
     assert bytes.fromhex(encoded).decode("utf-8") == "caldav:account:calendar"
 
 
+# ----------------------------------------------------------------------
+# Regression: NAME_MAX.  Exchange "availability" feeds carry a UID
+# holding a whole busy-time blob (131 chars), which hex encoding doubles
+# past the 255-byte file-name limit — os.replace then fails with
+# ENAMETOOLONG and the source syncs nothing.
+# ----------------------------------------------------------------------
+
+LONG_UID = ("busy-040000008200E00074C5B7101A82E00800000000F834F45EF356DD01"
+            "0000000000000000100000003046CD5A69826F41B9A2E6BEF1134317"
+            "-mod@kubux.net")
+
+
+def test_safe_filename_short_uid_stays_hex():
+    assert _safe_filename("test-uid-001") == "test-uid-001".encode().hex()
+
+
+def test_safe_filename_long_uid_fits_name_max():
+    assert len(LONG_UID) > 120                      # not a synthetic case
+    name = _safe_filename(LONG_UID)
+    assert len(f"{name}.ics".encode()) <= 255
+    assert len(f"{name}.json".encode()) <= 255
+
+
+def test_safe_filename_is_deterministic_and_injective():
+    """Long UIDs get a digest: same UID → same name, prefixes do not merge."""
+    assert _safe_filename(LONG_UID) == _safe_filename(LONG_UID)
+    assert _safe_filename(LONG_UID) != _safe_filename(LONG_UID + "x")
+    # A digest can never be mistaken for a hex-encoded name.
+    assert not set(_safe_filename(LONG_UID)) <= set("0123456789abcdef")
+
+
+def test_safe_filename_never_renames_a_name_that_fitted():
+    """The longest name NAME_MAX used to accept keeps its hex form.
+
+    A hex stem of 250 bytes plus ".json" is exactly 255, so 125-character
+    UIDs were writable before this helper changed — their existing cache
+    files must not be orphaned by the digest fallback.
+    """
+    uid = "u" * 125
+    assert _safe_filename(uid) == uid.encode().hex()
+    assert len(f"{_safe_filename(uid)}.json".encode()) == 255
+
+    # One character more did not fit, and now goes through the digest.
+    longer = "u" * 126
+    assert len(f"{longer.encode().hex()}.json".encode()) > 255
+    assert _safe_filename(longer).startswith("z")
+    assert len(_safe_filename(longer)) == 65        # 'z' + 256-bit digest
+
+
+def test_long_uid_event_round_trip(tmp_path):
+    """An event with a NAME_MAX-busting UID must save, load and delete."""
+    ical = BASIC_ICAL.replace("test-uid-001", LONG_UID)
+    fs = EventFS(base=tmp_path)
+    ev = ImmutableEvent.from_ical(ical, "ics:Availability", config_tz=UTC)
+    fs.save_event(ev)                                # used to raise OSError
+
+    loaded = fs.load_event("ics:Availability", LONG_UID)
+    assert loaded is not None
+    assert loaded.uid == LONG_UID
+
+    listed = fs.list_events("ics:Availability")
+    assert [e.uid for e in listed] == [LONG_UID]
+
+    fs.delete_event("ics:Availability", LONG_UID)
+    assert fs.list_events("ics:Availability") == []
+
+
 def test_save_and_load_event(tmp_path):
     fs = EventFS(base=tmp_path)
     ev = ImmutableEvent.from_ical(BASIC_ICAL, "src1", config_tz=UTC)
