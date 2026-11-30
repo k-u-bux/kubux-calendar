@@ -79,9 +79,6 @@ class SyncManager:
         # outdate_threshold are pruned on each check.
         self._sync_windows: list[tuple[datetime, datetime, datetime]] = []
 
-        # ICS subscription URLs (source_id → url)
-        self._ics_urls: dict[str, str] = {}
-
         # Single pending refresh slot.  When a new request arrives while
         # a refresh is running, it is MERGED into this slot (union of
         # windows) — see _enqueue_refresh.
@@ -120,7 +117,6 @@ class SyncManager:
         self._source_last_success = dict(other._source_last_success)
         self._sessions = dict(other._sessions)       # share live connections
         self._calendars = dict(other._calendars)      # share calendar metadata
-        self._ics_urls = dict(other._ics_urls)
 
     # ------------------------------------------------------------------
     # Public properties
@@ -199,12 +195,22 @@ class SyncManager:
                     return sub.outdate_threshold
         return self._config.outdate_threshold
 
+    def ics_url(self, source_id: str) -> Optional[str]:
+        """URL of the ICS subscription behind *source_id*, or None.
+
+        Derived from the config rather than kept in a second map, so a
+        subscription is fetchable on *every* refresh path — a registry
+        that only some entry points filled would silently skip the feed
+        on the others.
+        """
+        for sub in self._config.ics_subscriptions:
+            if f"ics:{sub.name}" == source_id:
+                return sub.url
+        return None
+
     # ------------------------------------------------------------------
     # Source registration / removal
     # ------------------------------------------------------------------
-
-    def register_ics(self, source_id: str, url: str) -> None:
-        self._ics_urls[source_id] = url
 
     def _remove_source(self, source_id: str) -> None:
         """Remove a source and all its data from local state.
@@ -232,7 +238,6 @@ class SyncManager:
         self._calendars.pop(source_id, None)
         self._source_last_success.pop(source_id, None)
         self._source_last_attempt.pop(source_id, None)
-        self._ics_urls.pop(source_id, None)
         self._fs.purge_source(source_id)
 
     # ------------------------------------------------------------------
@@ -361,7 +366,7 @@ class SyncManager:
             "sync_start": sync_start,
             "sync_end": sync_end,
         }
-        debug_log(Level.DEBUG, f"sync: _do_connect_all running, accounts={len(self._config.nextcloud_accounts)}, ics_urls={len(self._ics_urls)}")
+        debug_log(Level.DEBUG, f"sync: _do_connect_all running, accounts={len(self._config.nextcloud_accounts)}, ics_urls={len(self._config.ics_subscriptions)}")
 
         # --- CalDAV -------------------------------------------------------
         for account in self._config.nextcloud_accounts:
@@ -373,7 +378,8 @@ class SyncManager:
             self._register_calendars(result, session, account, calendars, now)
 
         # --- ICS — just register source metadata, no fetch yet ------------
-        for source_id, url in self._ics_urls.items():
+        for sub in self._config.ics_subscriptions:
+            source_id = f"ics:{sub.name}"
             debug_log(Level.DEBUG, f"sync: registering ICS {source_id} for later fetch")
             result["source_last_attempt"][source_id] = now
             result["source_last_success"][source_id] = now
@@ -702,13 +708,22 @@ class SyncManager:
     ) -> dict:
         """Fetch events for a single ICS source. Returns result dict — no shared state mutation."""
         result: dict = {"ok": False}
-        url = self._ics_urls.get(source_id)
+        url = self.ics_url(source_id)
         if url is None:
             return result
         raw = ics_fetch(url)
         if raw is None:
             return result
         texts = ics_parse_events(raw)
+        if texts is None:
+            # The server answered, but not with a calendar (login page,
+            # proxy error, truncated download).  Keeping the cached events
+            # is the only safe reading: replacing the source with "no
+            # events" would erase the whole subscription.
+            debug_log(Level.WARN,
+                      f"sync: {source_id} — response was not iCalendar data; "
+                      "keeping cached events")
+            return result
         events = []
         for t in texts:
             try:

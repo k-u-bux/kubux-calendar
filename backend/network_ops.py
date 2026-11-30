@@ -4,7 +4,11 @@ Pure network operations for Kubux Calendar v2.
 Stateless functions for CalDAV and ICS HTTP interactions.
 Every function blocks, returns data, and has no side effects
 beyond the network call itself.  Designed to run inside
-:func:`task_dispatch.dispatch_task`.
+:func:`task_dispatch.dispatch_task` — one call at a time.
+
+The ICS fetcher keeps a module-level :class:`requests.Session` purely so
+transient failures can be retried by its transport adapter; nothing else
+in here holds state between calls.
 """
 
 from dataclasses import dataclass, field
@@ -19,6 +23,8 @@ from caldav.lib import error as caldav_error
 
 from icalendar import Calendar as ICalCalendar
 import uuid as _uuid
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from library.log import debug_log, Level
 from library.timezone_utils import to_utc
@@ -265,18 +271,42 @@ def caldav_add_exdate(calendar: CalendarInfo,
 
 # ==================== ICS subscriptions ================================
 
-def ics_fetch(url: str, timeout: int = 30) -> Optional[str]:
-    """
-    Fetch an ICS feed.
+# A feed is fetched over whatever link the machine happens to have —
+# hotel wifi, tethering, a feed server mid-restart.  One dropped request
+# must not cost a whole refresh interval, so the session retries the
+# failures that mean "ask again" (connection resets, timeouts, 408/425/
+# 429 and the 5xx family) and never a 4xx that means "you cannot have
+# this".  `backoff_factor` paces the retries at 0.5 s, 1 s, 2 s.
+# The session is shared, so ics_fetch() keeps the caller's existing
+# contract: one call at a time (SyncManager serialises refreshes).
+_ICS_RETRY = Retry(
+    total=3,
+    connect=3,
+    read=3,
+    status=3,
+    backoff_factor=0.5,
+    status_forcelist=(408, 425, 429, 500, 502, 503, 504),
+    allowed_methods=frozenset({"GET", "HEAD"}),
+    raise_on_status=False,
+)
+_ICS_SESSION = requests.Session()
+_ICS_SESSION.mount("http://", HTTPAdapter(max_retries=_ICS_RETRY))
+_ICS_SESSION.mount("https://", HTTPAdapter(max_retries=_ICS_RETRY))
 
-    Returns raw VCALENDAR text, or *None* on failure.
+_ICS_HEADERS = {"User-Agent": "Kubux-Calendar/2.0", "Accept": "text/calendar"}
+
+
+def ics_fetch(url: str, timeout: int = 30) -> Optional[str]:
+    """Fetch an ICS feed.
+
+    Returns the raw response body, or *None* when the feed could not be
+    retrieved at all.  The body is returned unchecked — an error page or
+    a truncated feed reaches the caller, which must decide whether it is
+    a calendar (:func:`ics_parse_events`).  Transport failures are
+    retried by :data:`_ICS_SESSION` before this returns *None*.
     """
     try:
-        resp = requests.get(
-            url, timeout=timeout,
-            headers={"User-Agent": "Kubux-Calendar/2.0",
-                     "Accept": "text/calendar"},
-        )
+        resp = _ICS_SESSION.get(url, timeout=timeout, headers=_ICS_HEADERS)
         resp.raise_for_status()
         # Respect the server-declared charset.  iCalendar defaults to
         # UTF-8 (RFC 5545) when no charset is given — requests would
@@ -291,18 +321,24 @@ def ics_fetch(url: str, timeout: int = 30) -> Optional[str]:
         return None
 
 
-def ics_parse_events(vcalendar_text: str) -> list[str]:
-    """
-    Split a VCALENDAR into individual per-event VCALENDAR texts.
+def ics_parse_events(vcalendar_text: str) -> Optional[list[str]]:
+    """Split a VCALENDAR into individual per-event VCALENDAR texts.
 
     Each returned string is a standalone VCALENDAR containing exactly
     one VEVENT (suitable for :meth:`ImmutableEvent.from_ical`).
+
+    Returns *None* when *vcalendar_text* is not an iCalendar document —
+    an HTML login page, a proxy error, a truncated body.  A well-formed
+    calendar that simply has no VEVENTs yields ``[]``.  Callers must
+    keep the two apart: an unparseable body means "the feed is unknown",
+    not "the feed is empty", and replacing a cached feed with it would
+    throw away every event the subscription ever delivered.
     """
     try:
         cal = ICalCalendar.from_ical(vcalendar_text)
     except Exception as e:
-        debug_log(Level.WARN, f"ics: parse_events failed — {e}")
-        return []
+        debug_log(Level.WARN, f"ics: parse_events — not iCalendar: {e}")
+        return None
 
     results: list[str] = []
     for comp in cal.walk():

@@ -216,14 +216,27 @@ def test_properties_with_values():
 
 
 # ----------------------------------------------------------------------
-# register_ics
+# ics_url — derived from the config, so every refresh path can fetch
 # ----------------------------------------------------------------------
 
-def test_register_ics():
+def test_ics_url_from_config():
+    sub = MagicMock()
+    sub.name = "Holidays"
+    sub.url = "https://example.com/holidays.ics"
     cfg = _make_config()
+    cfg.ics_subscriptions = [sub]
+
     sm = SyncManager(fs=MagicMock(), index=MagicMock(), sources={}, config=cfg)
-    sm.register_ics("ics:Holidays", "https://example.com/holidays.ics")
-    assert sm._ics_urls["ics:Holidays"] == "https://example.com/holidays.ics"
+    assert sm.ics_url("ics:Holidays") == "https://example.com/holidays.ics"
+
+
+def test_ics_url_unknown_source():
+    cfg = _make_config()
+    cfg.ics_subscriptions = []
+
+    sm = SyncManager(fs=MagicMock(), index=MagicMock(), sources={}, config=cfg)
+    assert sm.ics_url("ics:Nonexistent") is None
+    assert sm.ics_url("caldav:Personal:cal1") is None
 
 
 # ----------------------------------------------------------------------
@@ -859,13 +872,22 @@ ICS_ICAL = (
 )
 
 
-def test_refresh_ics_ok(tmp_path):
+def _ics_fixture(tmp_path):
+    """SyncManager with one ICS subscription configured (URL from config)."""
     cfg = _make_config()
+    sub = MagicMock()
+    sub.name = "Holidays"
+    sub.url = "https://example.com/h.ics"
+    sub.refresh_interval = None
+    sub.outdate_threshold = None
+    cfg.ics_subscriptions = [sub]
     fs = EventFS(base=tmp_path)
-    idx = EventIndex()
     sources = {"ics:Holidays": CalendarSource(id="ics:Holidays", name="Holidays", source_type="ics")}
-    sm = SyncManager(fs=fs, index=idx, sources=sources, config=cfg)
-    sm.register_ics("ics:Holidays", "https://example.com/h.ics")
+    return SyncManager(fs=fs, index=EventIndex(), sources=sources, config=cfg), fs
+
+
+def test_refresh_ics_ok(tmp_path):
+    sm, fs = _ics_fixture(tmp_path)
     with patch("backend.sync_manager.ics_fetch", return_value=ICS_ICAL), \
          patch("backend.sync_manager.ics_parse_events", return_value=[ICS_ICAL]):
         result = sm._refresh_ics(
@@ -878,18 +900,40 @@ def test_refresh_ics_ok(tmp_path):
 
 
 def test_refresh_ics_fetch_fails(tmp_path):
-    cfg = _make_config()
-    fs = EventFS(base=tmp_path)
-    idx = EventIndex()
-    sources = {"ics:Holidays": CalendarSource(id="ics:Holidays", name="Holidays", source_type="ics")}
-    sm = SyncManager(fs=fs, index=idx, sources=sources, config=cfg)
-    sm.register_ics("ics:Holidays", "https://example.com/h.ics")
+    sm, fs = _ics_fixture(tmp_path)
     with patch("backend.sync_manager.ics_fetch", return_value=None):
         result = sm._refresh_ics(
             "ics:Holidays", datetime.now(UTC),
             datetime(2025, 1, 1, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC),
         )
     assert result["ok"] is False
+
+
+def test_refresh_ics_not_icalendar_keeps_cached_events(tmp_path):
+    """Regression: an HTML error page must not erase the subscription.
+
+    The feed answered with a non-calendar body (expired session, proxy
+    error, truncated download).  Reading that as "no events" used to
+    replace the cached feed with nothing and leave it empty until a
+    later fetch happened to succeed.
+    """
+    sm, fs = _ics_fixture(tmp_path)
+    with patch("backend.sync_manager.ics_fetch", return_value=ICS_ICAL), \
+         patch("backend.sync_manager.ics_parse_events", return_value=[ICS_ICAL]):
+        sm._refresh_ics(
+            "ics:Holidays", datetime.now(UTC),
+            datetime(2025, 1, 1, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC),
+        )
+    assert len(fs.list_events("ics:Holidays")) == 1
+
+    with patch("backend.sync_manager.ics_fetch", return_value="<html>Log in</html>"), \
+         patch("backend.sync_manager.ics_parse_events", return_value=None):
+        result = sm._refresh_ics(
+            "ics:Holidays", datetime.now(UTC),
+            datetime(2025, 1, 1, tzinfo=UTC), datetime(2026, 6, 1, tzinfo=UTC),
+        )
+    assert result["ok"] is False
+    assert len(fs.list_events("ics:Holidays")) == 1     # cache survives
 
 
 # ----------------------------------------------------------------------

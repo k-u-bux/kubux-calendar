@@ -64,7 +64,6 @@ class EventStore:
         self._accounts: list[dict] = []
         self._caldav_calendars: dict[str, CalendarInfo] = {}
         self._sessions: dict[str, DAVSession] = {}
-        self._ics_urls: dict[str, str] = {}
 
         # State persistence (visibility, colors)
         self._state_file = config.state_file
@@ -187,7 +186,6 @@ class EventStore:
         for sub in self.config.ics_subscriptions:
             sid = f"ics:{sub.name}"
             config_ics_ids.add(sid)
-            self._ics_urls[sid] = sub.url
             if sid not in self._sources:
                 self._sources[sid] = CalendarSource(
                     id=sid, name=sub.name, color=sub.color,
@@ -832,10 +830,7 @@ class EventStore:
         """
         if sync_start is None or sync_end is None:
             sync_start, sync_end = self._sync_window()
-        self._ensure_sync_manager()
-        # Register ICS URLs
-        for sid, url in self._ics_urls.items():
-            self._sync_manager.register_ics(sid, url)
+        self._sync_manager = self._ensure_sync_manager()
         self._sync_manager.connect_all_in_background(sync_start, sync_end)
 
     def refresh_in_background(
@@ -853,8 +848,6 @@ class EventStore:
         if sync_start is None or sync_end is None:
             sync_start, sync_end = self._sync_window()
         sm = self._ensure_sync_manager()
-        for sid, url in self._ics_urls.items():
-            sm.register_ics(sid, url)
         sm.refresh_in_background(calendar_id, sync_start, sync_end)
 
     def refresh_due_sources_in_background(self) -> None:
@@ -933,9 +926,6 @@ class EventStore:
         new._accounts = list(self._accounts)
         new._caldav_calendars = dict(self._caldav_calendars)
         new._sessions = dict(self._sessions)
-
-        # ICS URLs from new config
-        new._ics_urls = {f"ics:{sub.name}": sub.url for sub in new_config.ics_subscriptions}
 
         # Viewport — keep sync windows anchored at what the user sees
         new._viewport = self._viewport

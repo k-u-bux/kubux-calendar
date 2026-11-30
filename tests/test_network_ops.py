@@ -1,5 +1,7 @@
 """Tests for backend/network_ops.py."""
 
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch, MagicMock
 from backend.network_ops import ics_parse_events, ics_fetch
 
@@ -74,8 +76,23 @@ def test_ics_parse_events_no_vevents():
 
 
 def test_ics_parse_events_garbage():
+    """Garbage is *unknown*, not *empty* — callers must not wipe a feed."""
     results = ics_parse_events("not valid ical")
-    assert results == []
+    assert results is None
+
+
+def test_ics_parse_events_html_login_page():
+    """A 200-OK login/error page is not a calendar."""
+    results = ics_parse_events(
+        "<!DOCTYPE html><html><body>Please log in</body></html>")
+    assert results is None
+
+
+def test_ics_parse_events_truncated_feed():
+    """A download cut mid-flight must not read as 'no events'."""
+    results = ics_parse_events(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:x\r\nSUMMARY:half")
+    assert results is None
 
 
 def test_ics_parse_events_skips_non_vevent():
@@ -105,7 +122,7 @@ def test_ics_parse_events_skips_non_vevent():
 # ----------------------------------------------------------------------
 
 def test_ics_fetch_success():
-    with patch("backend.network_ops.requests.get") as mock_get:
+    with patch("backend.network_ops._ICS_SESSION.get") as mock_get:
         mock_resp = MagicMock()
         mock_resp.text = SINGLE_EVENT_ICAL
         mock_resp.raise_for_status = MagicMock()
@@ -121,7 +138,7 @@ def test_ics_fetch_success():
 
 
 def test_ics_fetch_http_error():
-    with patch("backend.network_ops.requests.get") as mock_get:
+    with patch("backend.network_ops._ICS_SESSION.get") as mock_get:
         import requests
         mock_resp = MagicMock()
         mock_resp.raise_for_status.side_effect = requests.HTTPError("404")
@@ -132,7 +149,7 @@ def test_ics_fetch_http_error():
 
 
 def test_ics_fetch_connection_error():
-    with patch("backend.network_ops.requests.get") as mock_get:
+    with patch("backend.network_ops._ICS_SESSION.get") as mock_get:
         import requests
         mock_get.side_effect = requests.ConnectionError("timeout")
 
@@ -141,7 +158,7 @@ def test_ics_fetch_connection_error():
 
 
 def test_ics_fetch_timeout():
-    with patch("backend.network_ops.requests.get") as mock_get:
+    with patch("backend.network_ops._ICS_SESSION.get") as mock_get:
         import requests
         mock_get.side_effect = requests.Timeout("timed out")
 
@@ -563,7 +580,7 @@ def test_caldav_add_exdate_undefined_tzid_does_not_count():
 # ----------------------------------------------------------------------
 
 def test_ics_fetch_respects_declared_charset():
-    with patch("backend.network_ops.requests.get") as mock_get:
+    with patch("backend.network_ops._ICS_SESSION.get") as mock_get:
         mock_resp = MagicMock()
         mock_resp.headers = {"Content-Type": "text/calendar; charset=iso-8859-1"}
         mock_resp.encoding = "iso-8859-1"
@@ -578,7 +595,7 @@ def test_ics_fetch_respects_declared_charset():
 
 
 def test_ics_fetch_defaults_to_utf8_without_charset():
-    with patch("backend.network_ops.requests.get") as mock_get:
+    with patch("backend.network_ops._ICS_SESSION.get") as mock_get:
         mock_resp = MagicMock()
         mock_resp.headers = {"Content-Type": "text/calendar"}
         mock_resp.encoding = None
@@ -589,3 +606,61 @@ def test_ics_fetch_defaults_to_utf8_without_charset():
         result = ics_fetch("https://example.com/cal.ics")
         assert result == SINGLE_EVENT_ICAL
         assert mock_resp.encoding == "utf-8"
+
+
+# ----------------------------------------------------------------------
+# Regression: a feed served over a flaky link must still arrive.  A
+# single dropped request used to cost the whole refresh interval.
+# ----------------------------------------------------------------------
+
+def _flaky_feed_server(fail_first: int):
+    """Local HTTP server that fails the first *fail_first* requests."""
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        seen = 0
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            H.seen += 1
+            if H.seen <= fail_first:
+                body, code, ctype = b"upstream hiccup", 503, "text/plain"
+            else:
+                body, code, ctype = SINGLE_EVENT_ICAL.encode(), 200, "text/calendar"
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, H
+
+
+def test_ics_fetch_retries_transient_failure():
+    srv, handler = _flaky_feed_server(fail_first=2)
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/feed.ics"
+        result = ics_fetch(url)
+        assert result == SINGLE_EVENT_ICAL
+        assert handler.seen == 3          # two failures, then the good one
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ics_fetch_gives_up_on_permanent_failure():
+    """A failure that does not heal is reported as one, after the retries."""
+    srv, handler = _flaky_feed_server(fail_first=99)
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/feed.ics"
+        assert ics_fetch(url) is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
