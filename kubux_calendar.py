@@ -12,6 +12,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
 
 from backend.config import Config
 from library.log import set_level, Level
@@ -43,9 +44,15 @@ def main():
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     
-    # Create application
-    app = QApplication(sys.argv)
+    # Create application.  Qt takes the instance part of the X window class
+    # (WM_CLASS) from argv[0], which the installed wrapper makes the path of
+    # this script; "kubux-calendar" matches StartupWMClass in
+    # kubux-calendar.desktop, so taskbars find the entry and its icon.
+    app = QApplication(["kubux-calendar"] + sys.argv[1:])
     app.setApplicationName("Kubux Calendar")
+    # The window's own icon (_NET_WM_ICON), from the icon theme, for window
+    # managers and task switchers that do not look at .desktop files.
+    app.setWindowIcon(QIcon.fromTheme("kubux-calendar"))
     
     # Load configuration
     try:
